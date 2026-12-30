@@ -49,7 +49,7 @@ The script is at `${CLAUDE_PLUGIN_ROOT}/scripts/token_next.py`. Run it as:
 
    Show the script's result. If it says the command was added but `/token` isn't listed yet, tell the user to restart Claude Code. Don't offer this again in the same session.
 
-7. Without live numbers, the percent is an estimate and drifts a few points, because Claude also counts usage token-next can't see. Whenever the user tells you the percent the app shows, such as "the app says 63%", sync to it instead of asking for anything else. The saved reset time is reused, so only the percent is needed:
+7. Without live numbers, the percent is an estimate and drifts a few points, because Claude also counts usage token-next can't see. It syncs itself when the user hits a limit, and says so. If the output says `Rough estimate` or that Claude `has kept answering`, the number may be well off, so ask once for the percent the app shows. Whenever the user tells you the percent the app shows, such as "the app says 63%", sync to it instead of asking for anything else. The saved reset time is reused, so only the percent is needed:
 
        python3 "${CLAUDE_PLUGIN_ROOT}/scripts/token_next.py" sync <percent>
 

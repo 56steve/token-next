@@ -17,6 +17,11 @@ from pathlib import Path
 
 PACE_MINUTES = 30
 PROJECTS_DAYS = 7
+# How far back the logs are read. Two weeks, so a weekly limit you hit can still be learned from when you
+# come back after its reset: that takes the usage from the start of the window that was hit.
+SCAN_DAYS = 14
+# The most log data the heads-up hook reads for one message, about a second of work. The rest waits for the next one.
+HOOK_READ_BYTES = 400_000_000
 ROUGH_BELOW_PERCENT = 10
 BAR_WIDTH = 20
 STATUSLINE_BAR_WIDTH = 10
@@ -31,6 +36,8 @@ PROJECTION_MAX_HOURS = 6
 AVERAGE_PACE_MIN_HOURS = 12
 # An estimate anchored to a sync older than this says it may have drifted.
 STALE_SYNC_HOURS = 12
+# Requests already running when a limit is hit can still finish. Usage later than this means the limit moved.
+HIT_GRACE_MINUTES = 10
 CHART_DAYS = 7
 CHART_LABEL_WIDTH = 7
 CHART_BAR_WIDTH = 14
@@ -41,7 +48,7 @@ SHORTCUT_MARKER = "<!-- installed by token-next -->"
 # What a shortcut written when this was called token-bar carries, so it is still recognized as ours.
 LEGACY_SHORTCUT_MARKER = "<!-- installed by token-bar -->"
 # Bumped when what the scan cache stores changes, so an older cache is read again instead of trusted.
-SCAN_CACHE_VERSION = 2
+SCAN_CACHE_VERSION = 3
 # The four kinds of tokens a request records, which are priced separately.
 TOKEN_KINDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 HISTORY_KEEP_SECONDS = 3 * 3600
@@ -230,8 +237,33 @@ def request_from_line(line, path, cutoff):
     return request_id, [when.timestamp(), tokens, project_name(entry, path), model, bool(entry.get("isSidechain")), effort, *counts]
 
 
+def limit_hit_from_line(line, cutoff):
+    """[epoch seconds of the hit, window key, epoch seconds of its reset] for a refused request, else None.
+
+    When a limit is reached, Claude Code logs which one and when it resets. Only the limits token-next
+    tracks count: a limit on one model, for example, says nothing about the account's weekly percent.
+    """
+    try:
+        entry = json.loads(line)
+        if entry.get("type") != "assistant":
+            return None
+        quota = entry.get("quotaLimits") or (entry.get("apiErrorParams") or {}).get("rate_limit_info")
+        if not quota or quota.get("status") != "rejected":
+            return None
+        key = next((key for key, window in WINDOWS.items() if window["live"] == quota.get("rateLimitType")), None)
+        hit_at = parse_time(entry["timestamp"])
+        resets_at = datetime.fromtimestamp(int(quota["resetsAt"]), timezone.utc)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
+        return None
+    if key is None or hit_at < cutoff:
+        return None
+    if not hit_at < resets_at <= hit_at + timedelta(hours=WINDOWS[key]["hours"]):
+        return None  # a reset outside the window can't be right
+    return [hit_at.timestamp(), key, resets_at.timestamp()]
+
+
 def read_new_requests(path, state, cutoff):
-    """Adds the requests written to `path` since `state['offset']` to `state['requests']`.
+    """Adds the requests and limit hits written to `path` since `state['offset']` to `state`.
 
     The logs only ever grow at the end, so a file that was read before only needs its new
     bytes. A last line that isn't finished yet is left for next time.
@@ -254,6 +286,10 @@ def read_new_requests(path, state, cutoff):
     for line in lines:
         if b'"usage"' not in line:  # most lines are not model responses, so skip parsing them
             continue
+        if b'"rejected"' in line:
+            hit = limit_hit_from_line(line, cutoff)
+            if hit:
+                state["hits"].append(hit)
         found = request_from_line(line, path, cutoff)
         if found:
             request_id, record = found
@@ -276,31 +312,54 @@ def load_scan_cache(cache_file, cutoff):
     return files
 
 
-def scan_requests(projects, cutoff, cache_file=None):
-    """Each request since `cutoff`, with its project, model, and whether a subagent made it.
+class ScanUnfinished(Exception):
+    """There was more new log data than the caller's budget. What was read is saved, so the next scan goes on."""
+
+
+def scan_logs(projects, cutoff, cache_file=None, max_bytes=None):
+    """(requests, limit hits) since `cutoff`.
+
+    Each request comes with its project, model, and whether a subagent made it. Each hit is
+    (when, window key, when that window resets). With max_bytes, it stops reading after about that
+    much new data, saves its progress and raises ScanUnfinished. It always reads at least one file.
 
     Claude Code writes the same request several times as it streams, so each is counted once.
     With a cache_file, what each log file contributed is remembered, so the next run reads only
     what was added since instead of everything again (which takes many seconds on a busy machine).
     """
     if not projects.is_dir():
-        return []
+        return [], []
     cached = load_scan_cache(cache_file, cutoff)
     files = {}
     by_request = {}
+    hits = set()
+    bytes_read, unfinished = 0, False
     for path in projects.rglob("*.jsonl"):
         try:
             stat = path.stat()
             if datetime.fromtimestamp(stat.st_mtime, timezone.utc) < cutoff:
                 continue
             state = cached.get(str(path))
-            valid = isinstance(state, dict) and isinstance(state.get("requests"), dict)
+            valid = isinstance(state, dict) and isinstance(state.get("requests"), dict) and isinstance(state.get("hits"), list)
             if not valid or not isinstance(state.get("offset"), int) or state["offset"] > stat.st_size:
-                state = {"offset": 0, "requests": {}}  # new, damaged, or shorter than before: start over
-            read_new_requests(path, state, cutoff)
+                state = {"offset": 0, "requests": {}, "hits": []}  # new, damaged, or shorter than before: start over
+            unread = stat.st_size - state["offset"]
+            if max_bytes is not None and unread and bytes_read and bytes_read + unread > max_bytes:
+                unfinished = True  # its earlier progress is kept, and its new data waits
+            else:
+                read_new_requests(path, state, cutoff)
+                bytes_read += unread
         except OSError:
             continue
         files[str(path)] = state
+        for hit in state["hits"]:
+            try:
+                hit_at, key, resets_at = hit
+                when = datetime.fromtimestamp(hit_at, timezone.utc)
+                if when >= cutoff and key in WINDOWS:
+                    hits.add((when, key, datetime.fromtimestamp(resets_at, timezone.utc)))
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue  # a damaged entry costs one hit, not the whole scan
         for request_id, record in state["requests"].items():
             try:
                 stamp, tokens, project, model, subagent, effort, *counts = record
@@ -315,14 +374,25 @@ def scan_requests(projects, cutoff, cache_file=None):
                 }
     if cache_file:
         save_scan_cache(cache_file, files, cutoff)
-    return list(by_request.values())
+    if unfinished:
+        raise ScanUnfinished
+    return list(by_request.values()), sorted(hits)
+
+
+def scan_requests(projects, cutoff, cache_file=None):
+    """Each request since `cutoff`. See scan_logs."""
+    return scan_logs(projects, cutoff, cache_file)[0]
 
 
 def save_scan_cache(cache_file, files, cutoff):
     """Saves per-file progress, dropping requests older than the cutoff. A failure only costs speed."""
     since = cutoff.timestamp()
     pruned = {
-        path: {"offset": state["offset"], "requests": {rid: r for rid, r in state["requests"].items() if r[0] >= since}}
+        path: {
+            "offset": state["offset"],
+            "requests": {rid: r for rid, r in state["requests"].items() if r[0] >= since},
+            "hits": [hit for hit in state["hits"] if hit[0] >= since],
+        }
         for path, state in files.items()
     }
     try:
@@ -334,9 +404,92 @@ def save_scan_cache(cache_file, files, cutoff):
         pass
 
 
+def scan_home(home, now, max_bytes=None):
+    """(requests, limit hits) from this machine's logs. Every command looks back the same way, so they share a cache."""
+    return scan_logs(home / ".claude" / "projects", now - timedelta(days=SCAN_DAYS), scan_cache_path(home), max_bytes)
+
+
+def usage_of(requests):
+    """(timestamp, tokens) for each request."""
+    return [(request["when"], request["tokens"]) for request in requests]
+
+
 def scan_usage(projects, cutoff, cache_file=None):
     """(timestamp, tokens) for each request since `cutoff`."""
-    return [(request["when"], request["tokens"]) for request in scan_requests(projects, cutoff, cache_file)]
+    return usage_of(scan_requests(projects, cutoff, cache_file))
+
+
+def last_sync(setting):
+    """When a window was last synced, or None when it never was or the record is unusable."""
+    try:
+        return parse_time(setting["synced"]["at"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def answered_after(records, hit_at, resets_at, now):
+    """Whether Claude kept answering between a limit hit and that limit's reset.
+
+    That happens after an upgrade, with extra usage, or when the limit is reset early. The hit then
+    says little about the real limit, and nothing in the logs says what replaced it.
+    """
+    resumed = hit_at + timedelta(minutes=HIT_GRACE_MINUTES)
+    return any(tokens and resumed < when < resets_at and when <= now for when, tokens in records)
+
+
+def hit_in_doubt(setting, records, now):
+    """Whether a window was synced from a hit that Claude has kept answering after."""
+    hit_at = last_sync(setting)
+    if not hit_at or setting["synced"].get("from") != "limit":
+        return False
+    return answered_after(records, hit_at, parse_time(setting["reset_at"]), now)
+
+
+def learn_from_hits(home, config, records, hits, now):
+    """Syncs each window to the last time its limit was hit, unless it was synced since. Returns the config.
+
+    A hit is the one moment the logs give an exact reading: the window was at 100%, and Claude said
+    when it resets. The usage counted up to then is the limit, so nothing has to be typed in. The
+    setting it replaces is kept, and comes back if Claude turns out to have kept answering.
+    """
+    changed = {}
+    for key, window in WINDOWS.items():
+        if key == "five_hour" and config.get("weekly_only"):
+            continue
+        setting = config.get(key) if isinstance(config.get(key), dict) else {}
+        if setting.get("previous") and hit_in_doubt(setting, records, now):
+            setting = changed[key] = setting["previous"]
+        synced_at = last_sync(setting)
+        news = [
+            (at, resets) for at, hit_key, resets in hits
+            if hit_key == key and at <= now and (not synced_at or at > synced_at) and not answered_after(records, at, resets, now)
+        ]
+        if not news:
+            continue
+        resets_at = max(resets for _, resets in news)
+        if synced_at and setting["synced"].get("from") == "limit" and setting.get("reset_at") == resets_at.isoformat():
+            continue  # a retry against the limit that was already learned from
+        hit_at = min(at for at, resets in news if resets == resets_at)
+        start = resets_at - timedelta(hours=window["hours"])
+        if start < now - timedelta(days=SCAN_DAYS):
+            continue  # part of that window is older than the scan, so its usage can't be added up
+        used = sum(tokens for when, tokens in records if start <= when <= hit_at)
+        if used:
+            changed[key] = {
+                "limit": used,
+                "reset_at": resets_at.isoformat(),
+                "synced": {"percent": 100.0, "at": hit_at.isoformat(), "from": "limit"},
+            }
+            if setting:
+                changed[key]["previous"] = {name: value for name, value in setting.items() if name != "previous"}
+    if not changed:
+        return config
+    config = {**config, **changed}
+    try:
+        write_json(config_path(home), config)
+    except OSError:
+        pass  # still right for this answer, and it is learned again next time
+    return config
 
 
 def recent_rate(records, start, now):
@@ -375,6 +528,12 @@ def format_age(seconds):
     if minutes < 24 * 60:
         return f"{minutes // 60}h {minutes % 60}m"
     return f"{minutes // (24 * 60)}d"
+
+
+def age_in_words(seconds):
+    """Like format_age, with days written out for a sentence: "53 days", or "1 day"."""
+    days = int(seconds // 86400)
+    return format_age(seconds) if days < 1 else f"{days} day{'' if days == 1 else 's'}"
 
 
 def recent_readings(series, now):
@@ -602,14 +761,16 @@ def build_report(home, now, section="summary"):
     section = SECTION_ALIASES.get(section, section)
     if section not in SECTIONS:
         raise ValueError(f"'{section}' is not a section. Choose from: {', '.join(SECTIONS[1:])}")
-    config = read_json(config_path(home)) or {}
+    requests, hits = scan_home(home, now)
+    records = usage_of(requests)
+    config = learn_from_hits(home, read_json(config_path(home)) or {}, records, hits, now)
     live = read_live(home)
     readings = live.get("rate_limits") or {}
-    records = None
 
     entries, sources, missing, shown = [], {}, [], set()
     estimated = False
-    sync_ages = []
+    sync_ages, rough_ages = [], []
+    synced_from_limit = kept_answering = False
     weekly_only = bool(config.get("weekly_only"))
     no_five_hour_reported = False
     for key, window in WINDOWS.items():
@@ -624,9 +785,6 @@ def build_report(home, now, section="summary"):
             else:
                 missing.append(key)
             continue
-        if records is None:
-            records = scan_usage(home / ".claude" / "projects", now - timedelta(days=PROJECTS_DAYS), scan_cache_path(home))
-
         period = timedelta(hours=window["hours"])
         limit = setting.get("limit") if setting else None
         anchor = parse_time(setting["reset_at"]) if setting and setting.get("reset_at") else None
@@ -652,6 +810,10 @@ def build_report(home, now, section="summary"):
             percent, sync_age = estimate_percent(setting, records, start, now)
             if sync_age is not None:
                 sync_ages.append(sync_age)
+                synced_from_limit = synced_from_limit or setting["synced"].get("from") == "limit"
+                kept_answering = kept_answering or hit_in_doubt(setting, records, now)
+            elif last_sync(setting):
+                rough_ages.append((now - last_sync(setting)).total_seconds())
             resets_at = start + period if anchor else None
             sources[window["label"]] = "estimate from your calibration"
             estimated = True
@@ -701,7 +863,7 @@ def build_report(home, now, section="summary"):
         return "\n".join(lines) + shortcut_hint(home)
 
     text = "\n\n".join(blocks)
-    chart = activity_chart(records or [], now)
+    chart = activity_chart(records, now)
     if section in ("chart", "all") and chart:
         text += "\n\n" + chart
     available = {
@@ -724,7 +886,16 @@ def build_report(home, now, section="summary"):
         text += "\n\nSource: " + "; ".join(f"{name}: {how}" for name, how in sources.items())
     if estimated:
         ask = "Tell me the % your app shows and I'll sync to it."
-        if not sync_ages:
+        if kept_answering:
+            text += (
+                f"\n\n≈ You hit the limit {format_age(max(sync_ages))} ago, but Claude has kept answering since, "
+                f"so 100% may be out of date. {ask}"
+            )
+        elif rough_ages:
+            text += f"\n\n≈ Rough estimate: last synced {age_in_words(max(rough_ages))} ago, so it may be well off. {ask}"
+        elif synced_from_limit:
+            text += f"\n\n≈ Synced by itself when you hit the limit {format_age(max(sync_ages))} ago. {ask}"
+        elif not sync_ages:
             text += f"\n\n≈ Estimate, can be a few points off. {ask}"
         else:
             age = format_age(max(sync_ages))
@@ -737,7 +908,8 @@ def build_report(home, now, section="summary"):
     if missing:
         names = ", ".join(WINDOWS[key]["label"] for key in missing)
         text += f"\n\nNot set up yet: {names}. Ask the user for its percent and reset time to add it."
-    if not records and not readings:
+    recently = now - timedelta(days=PROJECTS_DAYS)
+    if not readings and not any(when >= recently for when, _ in records):
         text += f"\n\nNo Claude Code usage found in the last {PROJECTS_DAYS} days."
     return f"{text}\nLive numbers: {live_on}{shortcut_hint(home)}"
 
@@ -973,14 +1145,23 @@ def warned_path(home):
 
 
 def estimated_readings(home, now):
-    """{window key: (percent, resets_at epoch)} from the synced estimate, for when there are no live numbers.
+    """{window key: (percent, resets_at epoch, seconds since the sync when it is from an earlier window, or None)}
 
-    Only windows whose estimate is anchored to a sync count. An estimate that was never synced
-    can be well off, and a false alarm is worse than no heads-up.
+    From the synced estimate, for when there are no live numbers. An estimate that was never synced
+    can be well off, and a false alarm is worse than no heads-up, so it doesn't count. A weekly sync
+    from an earlier week does, marked as rough, because the week always resets at the same time. A
+    5-hour window starts with your first message, so an earlier sync can't say when this one began.
     """
     config = read_json(config_path(home)) or {}
+    if not any(isinstance(config.get(key), dict) for key in WINDOWS):
+        return {}  # nothing set up: don't make every message wait for a scan
+    try:
+        requests, hits = scan_home(home, now, HOOK_READ_BYTES)
+    except ScanUnfinished:
+        return {}  # a partial count would read low, so say nothing until the backlog is read
+    records = usage_of(requests)
+    config = learn_from_hits(home, config, records, hits, now)
     found = {}
-    records = None
     for key, window in WINDOWS.items():
         setting = config.get(key)
         if (key == "five_hour" and config.get("weekly_only")) or not isinstance(setting, dict):
@@ -993,11 +1174,14 @@ def estimated_readings(home, now):
             continue
         period = timedelta(hours=window["hours"])
         start = window_start(anchor, period, now)
-        if records is None:
-            records = scan_usage(home / ".claude" / "projects", now - timedelta(days=PROJECTS_DAYS), scan_cache_path(home))
         percent, sync_age = estimate_percent(setting, records, start, now)
+        resets_at = int((start + period).timestamp())
+        synced_at = last_sync(setting)
         if sync_age is not None:
-            found[key] = (percent, int((start + period).timestamp()))
+            if not hit_in_doubt(setting, records, now):
+                found[key] = (percent, resets_at, None)
+        elif key == "weekly" and synced_at and synced_at < start:
+            found[key] = (min(percent, 100.0), resets_at, (now - synced_at).total_seconds())
     return found
 
 
@@ -1016,7 +1200,9 @@ def warning_for(home, now):
     state = read_json(warned_path(home)) or {}
     estimates = None
     messages = []
+    rough = False
     for key, window in WINDOWS.items():
+        rough_age = None
         reading = readings.get(window["live"]) if live_fresh else None
         if reading:
             percent, reset, estimated = float(reading["used_percentage"]), int(reading["resets_at"]), False
@@ -1025,7 +1211,7 @@ def warning_for(home, now):
                 estimates = estimated_readings(home, now)
             if key not in estimates:
                 continue
-            (percent, reset), estimated = estimates[key], True
+            (percent, reset, rough_age), estimated = estimates[key], True
         level = max((threshold for threshold in WARN_LEVELS if percent >= threshold), default=0)
         previous = state.get(key) or {}
         already_told = previous.get("level", 0) if previous.get("reset") == reset else 0
@@ -1034,11 +1220,15 @@ def warning_for(home, now):
             resets_in = format_remaining(reset - now.timestamp())
             how = "is around" if estimated else "is at"
             note = " (estimate)" if estimated else ""
+            if rough_age is not None:
+                rough = True
+                note = f" (rough estimate, last synced {age_in_words(rough_age)} ago)"
             messages.append(f"{window['label']} usage {how} {math.floor(percent)}%{note}, resetting in {resets_in}")
     if not messages:
         return None
     write_json(warned_path(home), state)
-    return "token-next: " + "; ".join(messages)
+    hint = ". To correct it, run /token-next:token sync with the % your app shows" if rough else ""
+    return "token-next: " + "; ".join(messages) + hint
 
 
 def hook_ran_path(home):
@@ -1099,7 +1289,7 @@ def calibrate(home, key, percent_text, reset_text, now):
         anchor = parse_time(saved)
     period = timedelta(hours=window["hours"])
     start = window_start(anchor, period, now)
-    records = scan_usage(home / ".claude" / "projects", now - timedelta(days=PROJECTS_DAYS), scan_cache_path(home))
+    records = usage_of(scan_home(home, now)[0])
     used = sum(tokens for when, tokens in records if start <= when <= now)
     if used == 0:
         raise ValueError("no Claude usage in this window yet, so there is nothing to calibrate against. Use Claude a little, then try again.")
@@ -1315,9 +1505,7 @@ def main(argv, home, stdin_text=None, script_path=None):
         if args.command in ("breakdown", "cost"):
             window = args.window or default_window(home)
             start = window_bounds(home, window, now)
-            cutoff = now - timedelta(days=PROJECTS_DAYS)  # the same horizon as everywhere else, so the cache is shared
-            everything = scan_requests(home / ".claude" / "projects", cutoff, scan_cache_path(home))
-            requests = [r for r in everything if start <= r["when"] <= now]
+            requests = [r for r in scan_home(home, now)[0] if start <= r["when"] <= now]
             label = WINDOWS[window]["label"].lower()
             if args.command == "cost":
                 return cost_text(requests, load_prices(home), label, prices_path(home)), 0
