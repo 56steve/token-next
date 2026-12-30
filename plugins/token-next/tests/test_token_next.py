@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -48,6 +49,18 @@ def usage_entry(request_id, when, model, effort=None, per_turn=None, input_token
     if per_turn is not None:
         entry["perTurnEffort"] = per_turn
     return json.dumps(entry)
+
+
+def limit_hit_line(when, resets, kind="seven_day", status="rejected"):
+    """The entry Claude Code writes when a request is refused because a limit was reached."""
+    return json.dumps({
+        "type": "assistant",
+        "timestamp": when.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        "requestId": f"hit_{int(when.timestamp())}",
+        "error": "rate_limit",
+        "quotaLimits": {"status": status, "resetsAt": int(resets.timestamp()), "rateLimitType": kind},
+        "message": {"model": "<synthetic>", "usage": {"input_tokens": 0, "output_tokens": 0}},
+    })
 
 
 class WindowTests(unittest.TestCase):
@@ -1323,6 +1336,281 @@ class WarnTests(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(text, "The heads-up hook last ran 0 min ago.")
+
+
+class LimitHitTests(unittest.TestCase):
+    """Claude Code logs the window and its reset when you hit a limit, so token-next can sync itself."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.projects = self.home / ".claude" / "projects" / "demo"
+        self.projects.mkdir(parents=True)
+        self.now = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
+        self.resets = self.now + timedelta(days=2)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def log(self, *lines):
+        (self.projects / "session.jsonl").write_text("\n".join(lines) + "\n")
+
+    def config(self):
+        return token_next.read_json(token_next.config_path(self.home)) or {}
+
+    def save_config(self, **config):
+        token_next.write_json(token_next.config_path(self.home), config)
+
+    def setting(self, percent, synced_at, limit=1_000_000, resets=None):
+        return {"limit": limit, "reset_at": (resets or self.resets).isoformat(),
+                "synced": {"percent": percent, "at": synced_at.isoformat()}}
+
+    def report(self, now=None):
+        return token_next.build_report(self.home, now or self.now)
+
+    def warning(self, now=None):
+        output = token_next.warning_output(self.home, now or self.now)
+        return json.loads(output)["systemMessage"] if output else ""
+
+    def test_a_weekly_hit_sets_everything_up_with_nothing_typed_in(self):
+        hit = self.now - timedelta(hours=3)
+        self.log(request_line("r1", hit - timedelta(hours=1), 800_000), limit_hit_line(hit, self.resets))
+
+        text = self.report()
+
+        weekly = self.config()["weekly"]
+        self.assertEqual(weekly["limit"], 800_000)
+        self.assertEqual(token_next.parse_time(weekly["reset_at"]), self.resets)
+        self.assertIn("  100%", text)
+        self.assertIn("resets in 2d 0h", text)
+        self.assertIn("Synced by itself when you hit the limit 3h 0m ago.", text)
+
+    def test_a_5_hour_hit_syncs_the_5_hour_window(self):
+        hit = self.now - timedelta(minutes=30)
+        self.log(request_line("r1", hit - timedelta(hours=1), 90_000),
+                 limit_hit_line(hit, self.now + timedelta(hours=2), kind="five_hour"))
+
+        self.report()
+
+        self.assertEqual(self.config()["five_hour"]["limit"], 90_000)
+        self.assertNotIn("weekly", self.config())
+
+    def test_a_hit_is_still_learned_from_after_the_limit_has_reset(self):
+        # Most people stop at the limit and come back after the reset, so this is the usual case.
+        resets = self.now - timedelta(days=1)
+        hit = resets - timedelta(days=1)
+        self.log(request_line("r1", resets - timedelta(days=6, hours=12), 700_000),
+                 request_line("r2", hit - timedelta(hours=1), 300_000),
+                 limit_hit_line(hit, resets),
+                 request_line("r3", self.now - timedelta(hours=1), 250_000))
+
+        text = self.report()
+
+        self.assertEqual(self.config()["weekly"]["limit"], 1_000_000)
+        self.assertIn("  25%", text)
+
+    def test_only_usage_from_the_window_that_was_hit_counts_toward_the_limit(self):
+        hit = self.now - timedelta(hours=1)
+        self.log(request_line("old", self.resets - timedelta(days=8), 400_000),
+                 request_line("r1", hit - timedelta(hours=1), 600_000),
+                 limit_hit_line(hit, self.resets),
+                 request_line("late", hit + timedelta(minutes=1), 5_000))
+
+        self.report()
+
+        self.assertEqual(self.config()["weekly"]["limit"], 600_000)
+
+    def test_your_own_newer_sync_wins_over_an_older_hit(self):
+        hit = self.now - timedelta(hours=5)
+        mine = self.setting(40, self.now - timedelta(hours=1))
+        self.save_config(weekly=mine)
+        self.log(request_line("r1", hit - timedelta(hours=1), 800_000), limit_hit_line(hit, self.resets))
+
+        self.report()
+
+        self.assertEqual(self.config()["weekly"], mine)
+
+    def test_a_newer_hit_replaces_an_older_sync(self):
+        hit = self.now - timedelta(hours=1)
+        self.save_config(weekly=self.setting(40, self.now - timedelta(days=2)))
+        self.log(request_line("r1", hit - timedelta(hours=1), 800_000), limit_hit_line(hit, self.resets))
+
+        self.report()
+
+        self.assertEqual(self.config()["weekly"]["limit"], 800_000)
+
+    def test_retries_after_a_hit_do_not_move_the_sync(self):
+        first = self.now - timedelta(hours=3)
+        self.log(request_line("r1", first - timedelta(hours=1), 800_000),
+                 limit_hit_line(first, self.resets), limit_hit_line(first + timedelta(hours=1), self.resets))
+
+        self.report()
+        self.report()
+
+        self.assertEqual(token_next.parse_time(self.config()["weekly"]["synced"]["at"]), first)
+
+    def test_other_limits_and_damaged_entries_are_ignored(self):
+        hit = self.now - timedelta(hours=1)
+        broken = json.loads(limit_hit_line(hit, self.resets))
+        broken["quotaLimits"]["resetsAt"] = "soon"
+        self.log(request_line("r1", hit - timedelta(hours=1), 800_000),
+                 limit_hit_line(hit, self.resets, kind="seven_day_opus"),
+                 limit_hit_line(hit, self.resets, status="allowed_warning"),
+                 limit_hit_line(hit, hit - timedelta(hours=1)),
+                 limit_hit_line(hit, hit + timedelta(days=30)),
+                 json.dumps(broken))
+
+        self.assertIn("Setup needed", self.report())
+        self.assertEqual(self.config(), {})
+
+    def test_a_hit_with_no_usage_in_the_logs_teaches_nothing(self):
+        self.log(limit_hit_line(self.now - timedelta(hours=1), self.resets))
+
+        self.assertIn("Setup needed", self.report())
+
+    def test_a_weekly_only_account_never_gets_a_5_hour_limit(self):
+        hit = self.now - timedelta(minutes=30)
+        self.save_config(weekly_only=True)
+        self.log(request_line("r1", hit - timedelta(hours=1), 90_000),
+                 limit_hit_line(hit, self.now + timedelta(hours=2), kind="five_hour"))
+
+        self.report()
+
+        self.assertEqual(self.config(), {"weekly_only": True})
+
+    def test_hits_survive_the_scan_cache(self):
+        hit = self.now - timedelta(hours=1)
+        self.log(request_line("r1", hit - timedelta(hours=1), 800_000), limit_hit_line(hit, self.resets))
+        self.report()
+        token_next.config_path(self.home).unlink()
+
+        self.report()
+
+        self.assertEqual(self.config()["weekly"]["limit"], 800_000)
+
+    def hit_then_more_usage(self):
+        """A hit three hours ago, and answers since: an upgrade, extra usage or an early reset moved the limit."""
+        hit = self.now - timedelta(hours=3)
+        before = [request_line("r1", hit - timedelta(hours=1), 800_000), limit_hit_line(hit, self.resets)]
+        return hit, before, request_line("r2", self.now - timedelta(minutes=20), 50_000)
+
+    def test_a_hit_that_claude_kept_answering_after_teaches_nothing(self):
+        _, before, after = self.hit_then_more_usage()
+        mine = self.setting(40, self.now - timedelta(days=2), limit=2_000_000)
+        self.save_config(weekly=mine)
+        self.log(*before, after)
+
+        self.report()
+
+        self.assertEqual(self.config()["weekly"], mine)
+
+    def test_a_hit_already_learned_is_undone_when_claude_keeps_answering(self):
+        hit, before, after = self.hit_then_more_usage()
+        mine = self.setting(40, self.now - timedelta(days=2), limit=2_000_000)
+        self.save_config(weekly=mine)
+        self.log(*before)
+        self.report(hit + timedelta(minutes=5))
+        self.assertEqual(self.config()["weekly"]["limit"], 800_000)
+        self.log(*before, after)
+
+        self.report()
+
+        self.assertEqual(self.config()["weekly"], mine)
+
+    def test_with_nothing_to_go_back_to_it_says_the_limit_has_moved(self):
+        hit, before, after = self.hit_then_more_usage()
+        self.log(*before)
+        self.report(hit + timedelta(minutes=5))
+        self.log(*before, after)
+
+        text = self.report()
+
+        self.assertIn("Claude has kept answering since", text)
+        self.assertIn("the % your app shows", text)
+        self.assertEqual(self.warning(), "")
+
+    def test_usage_after_the_reset_does_not_cast_doubt_on_a_hit(self):
+        resets = self.now - timedelta(hours=5)
+        hit = resets - timedelta(hours=5)
+        self.log(request_line("r1", hit - timedelta(hours=1), 800_000), limit_hit_line(hit, resets),
+                 request_line("r2", self.now - timedelta(hours=1), 50_000))
+
+        self.report()
+
+        self.assertEqual(self.config()["weekly"]["limit"], 800_000)
+
+    def test_the_hook_reads_a_large_backlog_a_part_at_a_time(self):
+        # The hook runs on every message, so it must not hold one up while it reads gigabytes of logs.
+        self.save_config(weekly=self.setting(10, self.now - timedelta(hours=9)))
+        for number in range(3):
+            (self.projects / f"s{number}.jsonl").write_text(
+                request_line(f"r{number}", self.now - timedelta(hours=1), 250_000) + "\n")
+        size = (self.projects / "s0.jsonl").stat().st_size
+
+        with mock.patch.object(token_next, "HOOK_READ_BYTES", size):
+            self.assertEqual(self.warning(), "")
+            self.assertEqual(self.warning(), "")
+            self.assertIn("around 85%", self.warning())
+
+    def test_files_with_nothing_new_do_not_use_up_the_hooks_turn(self):
+        cutoff = self.now - timedelta(days=14)
+        cache = token_next.scan_cache_path(self.home)
+        root = self.home / ".claude" / "projects"
+        for name in ("a", "b", "c"):
+            (self.projects / f"{name}.jsonl").write_text(request_line(name, self.now, 100) + "\n")
+        token_next.scan_logs(root, cutoff, cache)
+        for name in ("a", "b", "c"):  # whichever file is listed first, others have nothing new
+            with (self.projects / f"{name}.jsonl").open("a") as handle:
+                handle.write(request_line(name + "2", self.now, 100) + "\n")
+
+            requests, _ = token_next.scan_logs(root, cutoff, cache, max_bytes=1)
+
+        self.assertEqual(len(requests), 6)
+
+    def test_one_file_over_the_hooks_budget_is_still_read(self):
+        self.save_config(weekly=self.setting(10, self.now - timedelta(hours=9)))
+        self.log(request_line("r1", self.now - timedelta(hours=1), 750_000))
+
+        with mock.patch.object(token_next, "HOOK_READ_BYTES", 1):
+            self.assertIn("around 85%", self.warning())
+
+    def test_the_hook_learns_from_a_hit_too(self):
+        hit = self.now - timedelta(days=2)
+        resets = self.now - timedelta(days=1)
+        self.save_config(weekly=self.setting(40, self.now - timedelta(days=20), limit=9_000_000, resets=resets))
+        self.log(request_line("r1", hit - timedelta(hours=1), 1_000_000), limit_hit_line(hit, resets),
+                 request_line("r2", self.now - timedelta(hours=1), 850_000))
+
+        self.assertIn("Weekly usage is around 85% (rough estimate", self.warning())
+
+    def test_a_sync_from_an_earlier_week_shows_its_age(self):
+        self.save_config(weekly=self.setting(90, self.now - timedelta(days=53)))
+        self.log(request_line("r1", self.now - timedelta(hours=1), 560_000))
+
+        text = self.report()
+
+        self.assertIn("  56%", text)
+        self.assertIn("Rough estimate: last synced 53 days ago, so it may be well off.", text)
+        self.assertNotIn("can be a few points off", text)
+
+    def test_a_sync_from_an_earlier_week_still_warns_and_says_how_to_correct_it(self):
+        self.save_config(weekly=self.setting(90, self.now - timedelta(days=53)))
+        self.log(request_line("r1", self.now - timedelta(hours=1), 820_000))
+
+        self.assertEqual(
+            self.warning(),
+            "token-next: Weekly usage is around 82% (rough estimate, last synced 53 days ago), resetting in 2d 0h. "
+            "To correct it, run /token-next:token sync with the % your app shows",
+        )
+        self.assertEqual(self.warning(), "")  # still only once per level
+
+    def test_a_5_hour_sync_from_an_earlier_window_does_not_warn(self):
+        # A 5-hour window starts with your first message, so an old reset doesn't say when this one began.
+        resets = self.now + timedelta(hours=1)
+        self.save_config(five_hour=self.setting(50, self.now - timedelta(days=2), resets=resets))
+        self.log(request_line("r1", self.now - timedelta(minutes=20), 900_000))
+
+        self.assertEqual(self.warning(), "")
 
 
 class ShortcutTests(unittest.TestCase):
