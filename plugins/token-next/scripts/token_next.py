@@ -22,6 +22,8 @@ PROJECTS_DAYS = 7
 SCAN_DAYS = 14
 # The most log data the heads-up hook reads for one message, about a second of work. The rest waits for the next one.
 HOOK_READ_BYTES = 400_000_000
+# How much of the end of a chat's log is searched for its name. Claude Code writes the name again as the chat goes on.
+TITLE_READ_BYTES = 2_000_000
 ROUGH_BELOW_PERCENT = 10
 BAR_WIDTH = 20
 STATUSLINE_BAR_WIDTH = 10
@@ -201,6 +203,39 @@ def project_name(entry, path):
     return path.parent.name
 
 
+def chat_log(path):
+    """The log of the chat a file belongs to. A subagent's log sits in <chat>/subagents/, next to <chat>.jsonl."""
+    if path.parent.name == "subagents":
+        return path.parent.parent.with_suffix(".jsonl")
+    return path
+
+
+def chat_name(log):
+    """A chat's name: the latest one the user gave it, else the latest generated one, else the start of its id."""
+    untitled = f"Untitled {log.stem[:8]}"
+    try:
+        with log.open("rb") as handle:
+            handle.seek(max(log.stat().st_size - TITLE_READ_BYTES, 0))
+            lines = handle.read().split(b"\n")
+    except OSError:
+        return untitled
+    generated = None
+    for line in reversed(lines):
+        if b'-title"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        kind = entry.get("type") if isinstance(entry, dict) else None
+        title = entry.get({"custom-title": "customTitle", "ai-title": "aiTitle"}.get(kind)) if kind else None
+        title = " ".join(title.split()) if isinstance(title, str) else ""
+        if title and kind == "custom-title":
+            return title
+        generated = generated or title
+    return generated or untitled
+
+
 def request_from_line(line, path, cutoff):
     """(request id, [epoch seconds, tokens, project, model, subagent]) for a usage line, else None."""
     try:
@@ -319,7 +354,7 @@ class ScanUnfinished(Exception):
 def scan_logs(projects, cutoff, cache_file=None, max_bytes=None):
     """(requests, limit hits) since `cutoff`.
 
-    Each request comes with its project, model, and whether a subagent made it. Each hit is
+    Each request comes with its project, chat, model, and whether a subagent made it. Each hit is
     (when, window key, when that window resets). With max_bytes, it stops reading after about that
     much new data, saves its progress and raises ScanUnfinished. It always reads at least one file.
 
@@ -369,8 +404,8 @@ def scan_logs(projects, cutoff, cache_file=None, max_bytes=None):
             previous = by_request.get(request_id)
             if when >= cutoff and (previous is None or previous["tokens"] < tokens):
                 by_request[request_id] = {
-                    "when": when, "tokens": tokens, "project": project, "model": model, "subagent": subagent,
-                    "effort": effort, **dict(zip(TOKEN_KINDS, counts)),
+                    "when": when, "tokens": tokens, "project": project, "chat": chat_log(path), "model": model,
+                    "subagent": subagent, "effort": effort, **dict(zip(TOKEN_KINDS, counts)),
                 }
     if cache_file:
         save_scan_cache(cache_file, files, cutoff)
@@ -1129,6 +1164,10 @@ def breakdown_text(requests, window_label):
 
     lines = [f"Where your tokens went in the current {window_label} window · {format_tokens(total)} tokens counted", ""]
     lines += share_lines("By project", grouped_shares(requests, lambda r: r["project"]), total)
+    # Grouped by log and named afterwards, so two chats with the same name stay apart.
+    chats = grouped_shares(requests, lambda r: r["chat"])
+    named = [(chat_name(chat) if isinstance(chat, Path) else chat, tokens) for chat, tokens in chats]
+    lines += [""] + share_lines("By chat", named, total)
     lines += [""] + share_lines("By model", grouped_shares(requests, model_name), total, request_notes(requests, model_name))
     if any(request.get("effort") for request in requests):  # only when the logs record an effort level
         lines += [""] + share_lines(

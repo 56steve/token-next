@@ -1613,6 +1613,97 @@ class LimitHitTests(unittest.TestCase):
         self.assertEqual(self.warning(), "")
 
 
+class ChatBreakdownTests(unittest.TestCase):
+    """Which chats used the most. Claude Code keeps one log per chat and writes the chat's name into it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.projects = self.home / ".claude" / "projects" / "demo"
+        self.projects.mkdir(parents=True)
+        self.now = datetime.now(timezone.utc)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def chat(self, session, tokens, *extra, folder=None):
+        folder = folder or self.projects
+        folder.mkdir(parents=True, exist_ok=True)
+        usage = request_entry(f"r_{folder.name}_{session}", self.now - timedelta(minutes=10), tokens, "/work/alpha")
+        (folder / f"{session}.jsonl").write_text("\n".join([usage, *extra]) + "\n")
+
+    def named(self, title, kind="custom"):
+        return json.dumps({"type": f"{kind}-title", f"{kind}Title": title, "sessionId": "x"})
+
+    def chats(self):
+        """The lines of the By chat section."""
+        text, code = token_next.main(["breakdown", "weekly"], self.home)
+        self.assertEqual(code, 0)
+        self.assertIn("By chat\n", text)
+        return text.split("By chat\n")[1].split("\n\n")[0].splitlines()
+
+    def test_chats_are_listed_by_name_with_the_biggest_first(self):
+        self.chat("s1", 300, self.named("Write API tests"))
+        self.chat("s2", 700, self.named("Fix checkout flow"))
+
+        first, second = self.chats()
+
+        self.assertRegex(first, r"^  Fix checkout flow\s+█+░*\s+70%$")
+        self.assertRegex(second, r"^  Write API tests\s+█+░*\s+30%$")
+
+    def test_the_latest_name_is_used_after_a_rename(self):
+        self.chat("s1", 100, self.named("Old name"), self.named("New name"))
+
+        self.assertIn("New name", self.chats()[0])
+
+    def test_a_name_you_chose_wins_over_a_generated_one(self):
+        self.chat("s1", 100, self.named("My name"), self.named("Generated", kind="ai"))
+        self.assertIn("My name", self.chats()[0])
+
+        self.chat("s1", 100, self.named("Generated", kind="ai"))
+        self.assertIn("Generated", self.chats()[0])
+
+    def test_subagents_count_toward_the_chat_that_started_them(self):
+        self.chat("s1", 400, self.named("Big job"))
+        self.chat("agent-1", 600, folder=self.projects / "s1" / "subagents")
+
+        lines = self.chats()
+
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], r"Big job\s+█+\s+100%")
+
+    def test_two_chats_with_the_same_name_stay_separate(self):
+        self.chat("s1", 600, self.named("New chat"))
+        self.chat("s2", 400, self.named("New chat"))
+
+        self.assertEqual([line.split()[-1] for line in self.chats()], ["60%", "40%"])
+
+    def test_a_chat_without_a_usable_name_shows_the_start_of_its_id(self):
+        self.chat("0a1b2c3d-4e5f", 100, self.named("  "), '{"type": "custom-title", "customTitle": 5}', '{"custom-title" broken')
+
+        self.assertIn("Untitled 0a1b2c3d", self.chats()[0])
+
+    def test_a_name_with_line_breaks_stays_on_one_line(self):
+        self.chat("s1", 100, self.named("Fix\n\nthe   bug"))
+
+        self.assertIn("  Fix the bug ", self.chats()[0])
+
+    def test_only_the_end_of_a_long_chat_is_read_for_its_name(self):
+        self.chat("s1", 100, self.named("Too far back"), "x" * 500, self.named("Near the end"), "y" * 50)
+
+        with mock.patch.object(token_next, "TITLE_READ_BYTES", 300):
+            self.assertIn("Near the end", self.chats()[0])
+
+    def test_chats_past_the_top_five_are_folded_into_other(self):
+        for number in range(7):
+            self.chat(f"s{number}", 100 + number, self.named(f"Chat {number}"))
+
+        lines = self.chats()
+
+        self.assertEqual(len(lines), 6)
+        self.assertIn("other", lines[-1])
+
+
 class ShortcutTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
